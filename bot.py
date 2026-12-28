@@ -1,4 +1,4 @@
-"""TG-Reader: consent-based business chat revision notifications."""
+"""TG-Reader: business chat revision notifications."""
 import difflib
 import html
 import json
@@ -14,9 +14,6 @@ from pathlib import Path
 from cryptography.fernet import Fernet
 
 TTL = 24 * 60 * 60
-CONSENT = ('Согласен на хранение моих сообщений в TG-Reader до 24 часов '
-           'и отправку владельцу копий при правках и удалении; '
-           'уведомления могут остаться у получателя.')
 REVOKE = '/tgreader_off'
 ALLOWED = ['message', 'business_connection', 'business_message',
            'edited_business_message', 'deleted_business_messages']
@@ -133,7 +130,8 @@ class Reader:
         self.db.executescript('''
         CREATE TABLE IF NOT EXISTS settings(k TEXT PRIMARY KEY, v TEXT NOT NULL);
         CREATE TABLE IF NOT EXISTS connections(id TEXT PRIMARY KEY, owner_chat INTEGER NOT NULL);
-        CREATE TABLE IF NOT EXISTS consent(conn TEXT, peer INTEGER, since INTEGER, consent_mid INTEGER, PRIMARY KEY(conn,peer));
+        CREATE TABLE IF NOT EXISTS opted_out(peer INTEGER PRIMARY KEY);
+        DROP TABLE IF EXISTS consent;
         CREATE TABLE IF NOT EXISTS messages(conn TEXT, peer INTEGER, mid INTEGER, original BLOB, content BLOB, expires INTEGER,
           PRIMARY KEY(conn,peer,mid));
         CREATE TABLE IF NOT EXISTS outbox(id INTEGER PRIMARY KEY AUTOINCREMENT, conn TEXT, peer INTEGER,
@@ -154,7 +152,7 @@ class Reader:
         self.db.execute('INSERT OR REPLACE INTO settings VALUES(?,?)', (k, str(v)))
 
     def purge(self, conn=None, peer=None):
-        for table in ('consent', 'messages', 'outbox'):
+        for table in ('messages', 'outbox'):
             if conn is None:
                 self.db.execute(f'DELETE FROM {table}')
             elif peer is None:
@@ -173,31 +171,45 @@ class Reader:
     def connection(self, conn):
         return bool(self.db.execute('SELECT 1 FROM connections WHERE id=?', (conn,)).fetchone())
 
-    def permitted(self, conn, peer):
-        return bool(self.db.execute('SELECT 1 FROM consent WHERE conn=? AND peer=?', (conn, peer)).fetchone())
+    def opted_out(self, peer):
+        return bool(self.db.execute('SELECT 1 FROM opted_out WHERE peer=?', (peer,)).fetchone())
+
+    def opt_out(self, peer):
+        self.db.execute('INSERT OR IGNORE INTO opted_out VALUES(?)', (peer,))
+        for table in ('messages', 'outbox'):
+            self.db.execute(f'DELETE FROM {table} WHERE peer=?', (peer,))
 
     def command(self, msg):
-        if msg.get('from', {}).get('id') != self.owner or msg.get('chat', {}).get('type') != 'private':
+        if msg.get('chat', {}).get('type') != 'private':
             return
+        sender = msg.get('from', {}).get('id')
         command = msg.get('text', '').split('@', 1)[0].strip()
+        if sender != self.owner:
+            if sender is not None and command == REVOKE:
+                self.opt_out(sender)
+            return
         if command in ('/start', '/help'):
-            self.queue('<b>TG-Reader</b>\nАрхив только по явному согласию собеседника.\n'
+            self.queue('<b>TG-Reader</b>\nАрхив работает в чатах, выбранных в Telegram Business.\n'
+                       'Перед включением сообщите собеседникам, что текст и подписи хранятся до 24 часов, '
+                       'а при правках и удалении копии приходят вам и могут остаться в Telegram. '
+                       'Для отказа: /tgreader_off в бизнес-чате или в личке с ботом.\n\n'
                        '/status — состояние\n/pause — остановить и очистить\n/resume — включить\n'
-                       '/clear — удалить весь локальный архив и согласия\n\n'
-                       'Чтобы включить архив для собеседника, объясните условия и попросите его '
-                       'отправить в обычном бизнес-чате точную фразу:\n\n' + escape(CONSENT) +
-                       '\n\nОтзыв согласия: ' + escape(REVOKE))
+                       '/clear — удалить весь локальный архив')
         elif command == '/status':
-            count = self.db.execute('SELECT COUNT(*) FROM consent').fetchone()[0]
-            self.queue(f'TG-Reader: {"пауза" if self.setting("paused") == "1" else "активен"}\n'
-                       f'Чатов с согласием: {count}\nХранение: до 24 часов.\n'
+            count = self.db.execute('SELECT COUNT(*) FROM opted_out').fetchone()[0]
+            self.queue(f'TG-Reader: {"пауза" if self.setting("archive_enabled") != "1" else "активен"}\n'
+                       f'Собеседников с отключённым архивом: {count}\nХранение: до 24 часов.\n'
                        'Статус прочтения недоступен.')
         elif command == '/pause':
-            self.purge(); self.set('paused', 1); self.queue('Архивирование остановлено, локальные данные очищены.')
+            self.purge()
+            self.set('archive_enabled', 0)
+            self.queue('Архивирование остановлено, локальные данные очищены.')
         elif command == '/resume':
-            self.set('paused', 0); self.queue('Включено. Для каждого чата необходимо новое согласие.')
+            self.set('archive_enabled', 1)
+            self.queue('Архив включён для выбранных в Telegram Business чатов с учётом отказов.')
         elif command == '/clear':
-            self.purge(); self.queue('Локальные данные и согласия удалены. Уже доставленные уведомления могут остаться в Telegram.')
+            self.purge()
+            self.queue('Локальные данные удалены. Уже доставленные уведомления могут остаться в Telegram.')
 
     def process(self, update):
         uid = int(update['update_id'])
@@ -214,10 +226,10 @@ class Reader:
                         self.purge(c['id']); self.db.execute('DELETE FROM connections WHERE id=?', (c['id'],))
             elif 'message' in update:
                 self.command(update['message'])
-            elif self.setting('paused') != '1':
-                if 'business_message' in update:
-                    self.incoming(update['business_message'], False)
-                elif 'edited_business_message' in update:
+            elif 'business_message' in update:
+                self.incoming(update['business_message'], False)
+            elif self.setting('archive_enabled') == '1':
+                if 'edited_business_message' in update:
                     self.incoming(update['edited_business_message'], True)
                 elif 'deleted_business_messages' in update:
                     self.deleted(update['deleted_business_messages'])
@@ -236,20 +248,10 @@ class Reader:
             return  # no media downloads, no disappearing media
         if msg.get('has_protected_content') or msg.get('is_paid_post'):
             return
-        consent_row = self.db.execute('SELECT consent_mid FROM consent WHERE conn=? AND peer=?', (conn, peer)).fetchone()
-        if edited and consent_row and consent_row[0] == msg.get('message_id') and text.strip() != CONSENT:
-            self.purge(conn, peer)
-            self.queue('Сообщение с согласием изменено. Архив этого чата отключён и очищен.')
+        if not edited and text.strip() == REVOKE:
+            self.opt_out(peer)
             return
-        if text.strip() == REVOKE:
-            self.purge(conn, peer)
-            self.queue('Собеседник отозвал согласие. Локальный архив этого чата удалён.')
-            return
-        if text.strip() == CONSENT and not edited:
-            self.db.execute('INSERT OR IGNORE INTO consent VALUES(?,?,?,?)', (conn, peer, int(self.now()), int(msg['message_id'])))
-            self.queue(f'Получено явное согласие: {escape(chat_name(chat))}. Архив включён.', conn, peer)
-            return
-        if not self.permitted(conn, peer):
+        if self.setting('archive_enabled') != '1' or self.opted_out(peer):
             return
         mid = int(msg['message_id'])
         row = self.db.execute('SELECT content,expires,original FROM messages WHERE conn=? AND peer=? AND mid=?', (conn, peer, mid)).fetchone()
@@ -268,12 +270,7 @@ class Reader:
     def deleted(self, event):
         conn, chat = event.get('business_connection_id'), event.get('chat', {})
         peer = chat.get('id')
-        if not self.connection(conn) or not self.permitted(conn, peer):
-            return
-        consent = self.db.execute('SELECT consent_mid FROM consent WHERE conn=? AND peer=?', (conn, peer)).fetchone()
-        if consent and consent[0] in event.get('message_ids', []):
-            self.purge(conn, peer)
-            self.queue('Сообщение с согласием удалено. Архив этого чата отключён и очищен.')
+        if chat.get('type') != 'private' or not self.connection(conn) or self.opted_out(peer):
             return
         for mid in event.get('message_ids', []):
             row = self.db.execute('SELECT content,expires FROM messages WHERE conn=? AND peer=? AND mid=?',
