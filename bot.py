@@ -168,8 +168,30 @@ class Reader:
         self.db.execute('INSERT INTO outbox(conn,peer,content,expires) VALUES(?,?,?,?)',
                         (conn, peer, self.seal(content), expires or int(self.now()) + TTL))
 
+    def update_connection(self, connection):
+        if connection.get('user', {}).get('id') != self.owner:
+            return False
+        conn = connection['id']
+        if not connection.get('is_enabled'):
+            self.purge(conn)
+            self.db.execute('DELETE FROM connections WHERE id=?', (conn,))
+            return False
+        self.db.execute('INSERT OR REPLACE INTO connections VALUES(?,?)', (conn, connection['user_chat_id']))
+        return True
+
     def connection(self, conn):
-        return bool(self.db.execute('SELECT 1 FROM connections WHERE id=?', (conn,)).fetchone())
+        if not conn:
+            return False
+        if self.db.execute('SELECT 1 FROM connections WHERE id=?', (conn,)).fetchone():
+            return True
+        try:
+            connection = self.api.call('getBusinessConnection', business_connection_id=conn)
+        except ApiError as error:
+            if error.code not in (400, 403, 404):
+                raise
+            LOG.warning('Telegram Business connection unavailable (code %s)', error.code)
+            return False
+        return connection.get('id') == conn and self.update_connection(connection)
 
     def opted_out(self, peer):
         return bool(self.db.execute('SELECT 1 FROM opted_out WHERE peer=?', (peer,)).fetchone())
@@ -197,7 +219,9 @@ class Reader:
                        '/clear — удалить весь локальный архив')
         elif command == '/status':
             count = self.db.execute('SELECT COUNT(*) FROM opted_out').fetchone()[0]
+            connected = self.db.execute('SELECT COUNT(*) FROM connections').fetchone()[0]
             self.queue(f'TG-Reader: {"пауза" if self.setting("archive_enabled") != "1" else "активен"}\n'
+                       f'Подключений Telegram Business: {connected}\n'
                        f'Собеседников с отключённым архивом: {count}\nХранение: до 24 часов.\n'
                        'Статус прочтения недоступен.')
         elif command == '/pause':
@@ -218,12 +242,7 @@ class Reader:
                 return
             self.cleanup()
             if 'business_connection' in update:
-                c = update['business_connection']
-                if c.get('user', {}).get('id') == self.owner:
-                    if c.get('is_enabled'):
-                        self.db.execute('INSERT OR REPLACE INTO connections VALUES(?,?)', (c['id'], c['user_chat_id']))
-                    else:
-                        self.purge(c['id']); self.db.execute('DELETE FROM connections WHERE id=?', (c['id'],))
+                self.update_connection(update['business_connection'])
             elif 'message' in update:
                 self.command(update['message'])
             elif 'business_message' in update:
@@ -239,7 +258,7 @@ class Reader:
         conn = msg.get('business_connection_id')
         chat = msg.get('chat', {})
         peer = chat.get('id')
-        if not conn or not self.connection(conn) or chat.get('type') != 'private':
+        if chat.get('type') != 'private' or peer is None:
             return
         if peer == self.owner or msg.get('from', {}).get('id') != peer:
             return
@@ -249,9 +268,10 @@ class Reader:
         if msg.get('has_protected_content') or msg.get('is_paid_post'):
             return
         if not edited and text.strip() == REVOKE:
-            self.opt_out(peer)
+            if self.connection(conn):
+                self.opt_out(peer)
             return
-        if self.setting('archive_enabled') != '1' or self.opted_out(peer):
+        if self.setting('archive_enabled') != '1' or self.opted_out(peer) or not self.connection(conn):
             return
         mid = int(msg['message_id'])
         row = self.db.execute('SELECT content,expires,original FROM messages WHERE conn=? AND peer=? AND mid=?', (conn, peer, mid)).fetchone()
@@ -270,7 +290,7 @@ class Reader:
     def deleted(self, event):
         conn, chat = event.get('business_connection_id'), event.get('chat', {})
         peer = chat.get('id')
-        if chat.get('type') != 'private' or not self.connection(conn) or self.opted_out(peer):
+        if chat.get('type') != 'private' or peer is None or self.opted_out(peer) or not self.connection(conn):
             return
         for mid in event.get('message_ids', []):
             row = self.db.execute('SELECT content,expires FROM messages WHERE conn=? AND peer=? AND mid=?',

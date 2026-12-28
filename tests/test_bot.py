@@ -1,11 +1,20 @@
 import unittest
 from cryptography.fernet import Fernet
-from bot import Reader, TTL, diff, edit_alert, parts
+from bot import ApiError, Reader, TTL, diff, edit_alert, parts
 
 
 class FakeAPI:
-    def __init__(self): self.calls = []
-    def call(self, method, **kwargs): self.calls.append((method, kwargs))
+    def __init__(self):
+        self.calls = []
+        self.connections = {}
+
+    def call(self, method, **kwargs):
+        self.calls.append((method, kwargs))
+        if method == 'getBusinessConnection':
+            result = self.connections[kwargs['business_connection_id']]
+            if isinstance(result, ApiError):
+                raise result
+            return result
 
 
 class TestReader(unittest.TestCase):
@@ -34,7 +43,7 @@ class TestReader(unittest.TestCase):
 
     def sent(self):
         self.r.flush()
-        return '\n'.join(x[1]['text'] for x in self.api.calls)
+        return '\n'.join(params['text'] for method, params in self.api.calls if method == 'sendMessage')
 
     def owner_command(self, command):
         self.send('message', {'from': {'id': 1}, 'chat': {'id': 1, 'type': 'private'}, 'text': command})
@@ -60,6 +69,48 @@ class TestReader(unittest.TestCase):
         self.assertIn('&lt;Test&gt;', output)
         self.assertEqual(self.count(), 0)
         self.assertTrue(all(x[0]=='sendMessage' and x[1]['chat_id']==1 for x in self.api.calls))
+
+    def test_recovers_connection_without_initial_update(self):
+        self.owner_command('/resume')
+        self.api.connections['existing'] = {
+            'id': 'existing', 'user': {'id': 1}, 'user_chat_id': 1, 'is_enabled': True,
+        }
+        self.message('исходный текст', business_connection_id='existing')
+        self.message('новый текст', edited=True, business_connection_id='existing')
+        self.send('deleted_business_messages', {
+            'business_connection_id': 'existing', 'chat': self.chat, 'message_ids': [10],
+        })
+        output = self.sent()
+        self.assertIn('исходный', output)
+        self.assertIn('новый текст', output)
+        self.assertEqual(self.count(), 0)
+        self.assertEqual(sum(method == 'getBusinessConnection' for method, _ in self.api.calls), 1)
+
+    def test_does_not_archive_for_unverified_connections(self):
+        self.owner_command('/resume')
+        self.api.connections.update({
+            'foreign': {'id': 'foreign', 'user': {'id': 9}, 'user_chat_id': 9, 'is_enabled': True},
+            'disabled': {'id': 'disabled', 'user': {'id': 1}, 'user_chat_id': 1, 'is_enabled': False},
+            'missing': ApiError(400),
+        })
+        for conn in self.api.connections:
+            with self.subTest(conn=conn):
+                self.message('private', business_connection_id=conn)
+                self.assertEqual(self.count(), 0)
+
+    def test_retries_connection_lookup_after_transient_error(self):
+        self.owner_command('/resume')
+        self.api.connections['existing'] = ApiError(429, 3)
+        offset = self.r.setting('offset')
+        with self.assertRaises(ApiError):
+            self.message('private', business_connection_id='existing')
+        self.assertEqual(self.r.setting('offset'), offset)
+        self.api.connections['existing'] = {
+            'id': 'existing', 'user': {'id': 1}, 'user_chat_id': 1, 'is_enabled': True,
+        }
+        self.uid -= 1
+        self.message('private', business_connection_id='existing')
+        self.assertEqual(self.count(), 1)
 
     def test_revoke_purges(self):
         self.owner_command('/resume')
